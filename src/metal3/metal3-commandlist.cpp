@@ -1141,7 +1141,7 @@ namespace nvrhi::metal3
         view.bufferOffset = allocation.allocation.offset + resource.bufferOffset;
         view.bufferSize = std::min(resource.bufferSize, NSUInteger(allocation.writtenSize - resource.bufferOffset));
         IRDescriptorTableSetBufferView(entry, &view);
-        m_ReferencedNativeBuffers.push_back(allocation.allocation.buffer);
+        referenceNativeBuffer(allocation.allocation.buffer);
         return true;
     }
 
@@ -1187,40 +1187,49 @@ namespace nvrhi::metal3
     {
         m_ActiveSerial = ++m_SubmittedSerial;
         m_CurrentChunk = size_t(-1);
+        m_UsedInCommandBuffer = false;
     }
     void UploadManager::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
     {
         if (!commandBuffer || m_ActiveSerial == 0)
             return;
 
-        const uint64_t submittedSerial = m_ActiveSerial;
-        std::shared_ptr<std::atomic<uint64_t>> completedSerial = m_CompletedSerial;
-        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
-            uint64_t previousValue = completedSerial->load(std::memory_order_relaxed);
-            while (previousValue < submittedSerial &&
-                !completedSerial->compare_exchange_weak(previousValue, submittedSerial,
-                    std::memory_order_release, std::memory_order_relaxed))
-            {
-            }
-        }];
+        if (m_UsedInCommandBuffer)
+        {
+            const uint64_t submittedSerial = m_ActiveSerial;
+            std::shared_ptr<std::atomic<uint64_t>> completedSerial = m_CompletedSerial;
+            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+                uint64_t previousValue = completedSerial->load(std::memory_order_relaxed);
+                while (previousValue < submittedSerial &&
+                    !completedSerial->compare_exchange_weak(previousValue, submittedSerial,
+                        std::memory_order_release, std::memory_order_relaxed))
+                {
+                }
+            }];
+        }
         m_ActiveSerial = 0;
         m_CurrentChunk = size_t(-1);
+        m_UsedInCommandBuffer = false;
     }
 
     void UploadManager::discardCommandBuffer()
     {
         if (m_ActiveSerial == 0)
             return;
-        for (Chunk& chunk : m_Chunks)
+        if (m_UsedInCommandBuffer)
         {
-            if (chunk.lastUsedSerial == m_ActiveSerial)
+            for (Chunk& chunk : m_Chunks)
             {
-                chunk.lastUsedSerial = 0;
-                chunk.offset = 0;
+                if (chunk.lastUsedSerial == m_ActiveSerial)
+                {
+                    chunk.lastUsedSerial = 0;
+                    chunk.offset = 0;
+                }
             }
         }
         m_ActiveSerial = 0;
         m_CurrentChunk = size_t(-1);
+        m_UsedInCommandBuffer = false;
     }
 
     /*
@@ -1290,6 +1299,7 @@ namespace nvrhi::metal3
 
         chunk->offset = offset + size;
         chunk->lastUsedSerial = m_ActiveSerial;
+        m_UsedInCommandBuffer = true;
         return allocation;
     }
 
@@ -1330,8 +1340,18 @@ namespace nvrhi::metal3
 
     void TransientIndirectResourcePool::beginCommandBuffer()
     {
-        std::lock_guard<std::mutex> lock(m_State->mutex);
+        m_Recording = true;
         m_ActiveSlot = size_t(-1);
+    }
+
+    bool TransientIndirectResourcePool::ensureActiveSlot()
+    {
+        if (m_ActiveSlot != size_t(-1))
+            return true;
+        if (!m_Recording)
+            return false;
+
+        std::lock_guard<std::mutex> lock(m_State->mutex);
         for (size_t index = 0; index < m_State->slots.size(); ++index)
         {
             if (!m_State->slots[index].inFlight)
@@ -1359,10 +1379,12 @@ namespace nvrhi::metal3
             page.writeOffset = 0;
         for (BufferPage& page : slot.privatePages)
             page.writeOffset = 0;
+        return true;
     }
 
     void TransientIndirectResourcePool::submitCommandBuffer(id<MTLCommandBuffer> commandBuffer)
     {
+        m_Recording = false;
         if (!commandBuffer || m_ActiveSlot == size_t(-1))
             return;
 
@@ -1378,6 +1400,9 @@ namespace nvrhi::metal3
 
     void TransientIndirectResourcePool::discardCommandBuffer()
     {
+        m_Recording = false;
+        if (m_ActiveSlot == size_t(-1))
+            return;
         std::lock_guard<std::mutex> lock(m_State->mutex);
         if (m_ActiveSlot != size_t(-1))
         {
@@ -1401,7 +1426,7 @@ namespace nvrhi::metal3
         std::vector<BufferPage> FrameSlot::*pages)
     {
         TransientBufferAllocation allocation;
-        if (size == 0 || m_ActiveSlot == size_t(-1))
+        if (size == 0 || !ensureActiveSlot())
             return allocation;
 
         FrameSlot& slot = m_State->slots[m_ActiveSlot];
@@ -1487,7 +1512,7 @@ namespace nvrhi::metal3
             *wasCreated = false;
         if (capacityOut)
             *capacityOut = 0;
-        if (!descriptor || requiredCapacity == 0 || m_ActiveSlot == size_t(-1))
+        if (!descriptor || requiredCapacity == 0 || !ensureActiveSlot())
             return nil;
 
         IndirectCommandBufferKey key;
@@ -1897,6 +1922,9 @@ namespace nvrhi::metal3
         m_BindingStatesDirty = true;
         m_ArgumentTablesDirty = false;
         m_DebugGroups.clear();
+        m_RecentNativeBuffers = {};
+        m_MarkersEnabled = traceMetalRuntime() || encoderExecutionStatusEnabled() ||
+            [MTLCaptureManager sharedCaptureManager].isCapturing;
         m_UploadManager.beginCommandBuffer();
         m_ArgumentTableManager.beginCommandBuffer();
         m_TransientIndirectResources.beginCommandBuffer();
@@ -1962,6 +1990,7 @@ namespace nvrhi::metal3
         m_StateTracker.commandListSubmitted();
         if (m_EncoderFenceArmed)
             m_Device->m_Queues[uint32_t(m_Desc.queueType)].fenceArmed = true;
+        m_RecentNativeBuffers = {};
         m_LifetimeTracker->m_CommandBuffers.push_back({
             trackedCmdBuffer,
             std::move(m_ReferencedBindingSets),
@@ -2471,9 +2500,9 @@ namespace nvrhi::metal3
         m_CurrentGraphicsStateValid = true;
         m_CurrentMeshletStateValid = false;
         if (state.pipeline)
-            m_ReferencedStateResources.emplace_back(state.pipeline);
+            referenceStateResource(state.pipeline);
         if (state.framebuffer)
-            m_ReferencedStateResources.emplace_back(state.framebuffer);
+            referenceStateResource(state.framebuffer);
         for (const VertexBufferBinding& binding : state.vertexBuffers)
             referenceBuffer(binding.buffer);
         referenceBuffer(state.indexBuffer.buffer);
@@ -3570,7 +3599,7 @@ namespace nvrhi::metal3
         m_CurrentComputeState = state;
         m_CurrentComputeStateValid = true;
         if (state.pipeline)
-            m_ReferencedStateResources.emplace_back(state.pipeline);
+            referenceStateResource(state.pipeline);
         referenceBuffer(state.indirectParams);
         if (m_EnableAutomaticBarriers)
         {
@@ -3598,7 +3627,7 @@ namespace nvrhi::metal3
         const ArgumentTableAllocation allocation = getOrCreateArgumentTable(pipeline->computeBindingPlan, state.bindings);
         if (allocation.buffer)
         {
-            m_ReferencedNativeBuffers.push_back(allocation.buffer);
+            referenceNativeBuffer(allocation.buffer);
             [encoder setBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
         }
         else if (traceMetalRuntime() && pipeline->computeBindingPlan.valid && pipeline->computeBindingPlan.resourceCount != 0)
@@ -3694,7 +3723,8 @@ namespace nvrhi::metal3
             auto* buffer = static_cast<Buffer*>(vb.buffer);
             if (traceMetalRuntime() && !buffer)
                 m_Context.warning("[metal3-trace] null vertex buffer at slot " + std::to_string(vb.slot));
-            m_ReferencedNativeBuffers.push_back(buffer ? buffer->buffer : nil);
+            if (buffer && buffer->buffer)
+                referenceNativeBuffer(buffer->buffer);
             bindGraphicsBuffer(encoder, buffer ? buffer->buffer : nil, NSUInteger(vb.offset),
                 c_MscVertexBufferBindPoint + vb.slot, MTLRenderStageVertex);
         }
@@ -3989,7 +4019,7 @@ namespace nvrhi::metal3
         if (!allocation.buffer)
             return;
 
-        m_ReferencedNativeBuffers.push_back(allocation.buffer);
+        referenceNativeBuffer(allocation.buffer);
 
         bindGraphicsBuffer(encoder, allocation.buffer, allocation.offset, kIRArgumentBufferBindPoint, stages);
 
@@ -4091,7 +4121,7 @@ namespace nvrhi::metal3
             return false;
 
         std::memcpy(allocation.cpuAddress, vertexBuffers, sizeof(IRRuntimeVertexBuffers));
-        m_ReferencedNativeBuffers.push_back(allocation.buffer);
+        referenceNativeBuffer(allocation.buffer);
         m_GeometryEmulationVertexBuffers = allocation.buffer;
         m_GeometryEmulationVertexBuffersOffset = allocation.offset;
         [encoder setObjectBuffer:allocation.buffer offset:allocation.offset atIndex:0];
@@ -4139,6 +4169,22 @@ namespace nvrhi::metal3
             referenceBindingSet(bindingSet);
         if (state.pipeline)
             bindDescriptorTables(encoder, state.bindings, static_cast<ComputePipeline*>(state.pipeline)->computeBindingPlan);
+    }
+
+    void CommandList::referenceNativeBuffer(id<MTLBuffer> buffer)
+    {
+        if (!buffer || buffer == m_RecentNativeBuffers[0] || buffer == m_RecentNativeBuffers[1])
+            return;
+        m_RecentNativeBuffers[1] = m_RecentNativeBuffers[0];
+        m_RecentNativeBuffers[0] = buffer;
+        m_ReferencedNativeBuffers.push_back(buffer);
+    }
+
+    void CommandList::referenceStateResource(IResource* resource)
+    {
+        if (!resource || (!m_ReferencedStateResources.empty() && m_ReferencedStateResources.back().Get() == resource))
+            return;
+        m_ReferencedStateResources.emplace_back(resource);
     }
 
     void CommandList::referenceBindingSet(IBindingSet* bindingSet)
@@ -4220,7 +4266,7 @@ namespace nvrhi::metal3
             const ArgumentTableAllocation allocation = getOrCreateArgumentTable(pipeline->computeBindingPlan, m_CurrentComputeState.bindings);
             if (!allocation.buffer)
                 return;
-            m_ReferencedNativeBuffers.push_back(allocation.buffer);
+            referenceNativeBuffer(allocation.buffer);
             [m_ComputeEncoder setBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
         }
     }
@@ -4278,7 +4324,7 @@ namespace nvrhi::metal3
 
     void CommandList::beginMarker(const char* name)
     {
-        if (!name)
+        if (!name || !m_MarkersEnabled)
             return;
         NSString* label = [NSString stringWithUTF8String:name];
         [trackedCmdBuffer pushDebugGroup:label];
@@ -4288,6 +4334,8 @@ namespace nvrhi::metal3
 
     void CommandList::endMarker()
     {
+        if (!m_MarkersEnabled)
+            return;
         [trackedCmdBuffer popDebugGroup];
         if (!m_DebugGroups.empty())
             m_DebugGroups.pop_back();

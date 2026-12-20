@@ -48,7 +48,7 @@ namespace nvrhi::metal3
     {
         if (texture)
         {
-            m_ReferencedStateResources.emplace_back(texture);
+            referenceStateResource(texture);
             m_StateTracker.requireTextureState(&static_cast<Texture*>(texture)->stateExtension, subresources, stateBits);
         }
     }
@@ -57,7 +57,7 @@ namespace nvrhi::metal3
     {
         if (buffer)
         {
-            m_ReferencedStateResources.emplace_back(buffer);
+            referenceStateResource(buffer);
             m_StateTracker.requireBufferState(&static_cast<Buffer*>(buffer)->stateExtension, stateBits);
         }
     }
@@ -134,23 +134,23 @@ namespace nvrhi::metal3
             switch (item.type)
             {
             case ResourceType::Texture_SRV:
-                setTextureState(static_cast<ITexture*>(item.resourceHandle), item.subresources, srvState);
+                m_StateTracker.requireTextureState(&static_cast<Texture*>(item.resourceHandle)->stateExtension, item.subresources, srvState);
                 break;
             case ResourceType::Texture_UAV:
-                setTextureState(static_cast<ITexture*>(item.resourceHandle), item.subresources, ResourceStates::UnorderedAccess);
+                m_StateTracker.requireTextureState(&static_cast<Texture*>(item.resourceHandle)->stateExtension, item.subresources, ResourceStates::UnorderedAccess);
                 break;
             case ResourceType::TypedBuffer_SRV:
             case ResourceType::StructuredBuffer_SRV:
             case ResourceType::RawBuffer_SRV:
-                setBufferState(static_cast<IBuffer*>(item.resourceHandle), srvState);
+                m_StateTracker.requireBufferState(&static_cast<Buffer*>(item.resourceHandle)->stateExtension, srvState);
                 break;
             case ResourceType::TypedBuffer_UAV:
             case ResourceType::StructuredBuffer_UAV:
             case ResourceType::RawBuffer_UAV:
-                setBufferState(static_cast<IBuffer*>(item.resourceHandle), ResourceStates::UnorderedAccess);
+                m_StateTracker.requireBufferState(&static_cast<Buffer*>(item.resourceHandle)->stateExtension, ResourceStates::UnorderedAccess);
                 break;
             case ResourceType::ConstantBuffer:
-                setBufferState(static_cast<IBuffer*>(item.resourceHandle), ResourceStates::ConstantBuffer);
+                m_StateTracker.requireBufferState(&static_cast<Buffer*>(item.resourceHandle)->stateExtension, ResourceStates::ConstantBuffer);
                 break;
             default:
                 break;

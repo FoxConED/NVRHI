@@ -297,6 +297,7 @@ namespace nvrhi::metal3
         uint64_t m_SubmittedSerial = 0;
         uint64_t m_ActiveSerial = 0;
         size_t m_CurrentChunk = size_t(-1);
+        bool m_UsedInCommandBuffer = false;
         std::shared_ptr<std::atomic<uint64_t>> m_CompletedSerial;
         std::vector<Chunk> m_Chunks;
 
@@ -393,7 +394,9 @@ namespace nvrhi::metal3
         // command buffer cannot update a destroyed CommandList instance.
         std::shared_ptr<State> m_State;
         size_t m_ActiveSlot = size_t(-1);
+        bool m_Recording = false;
 
+        bool ensureActiveSlot();
         TransientBufferAllocation allocate(NSUInteger size, NSUInteger alignment,
             MTLResourceOptions options, std::vector<BufferPage> FrameSlot::*pages);
     };
@@ -940,6 +943,10 @@ namespace nvrhi::metal3
         std::unordered_map<Buffer*, VolatileBufferAllocation> m_VolatileBufferAllocations;
         uint64_t m_VolatileBufferWriteVersion = 0;
         std::vector<NSString*> m_DebugGroups;
+        std::array<__unsafe_unretained id<MTLBuffer>, 2> m_RecentNativeBuffers{};
+        bool m_MarkersEnabled = false;
+        void referenceNativeBuffer(id<MTLBuffer> buffer);
+        void referenceStateResource(IResource* resource);
         void beginEncoding(id<MTLAccelerationStructureCommandEncoder> encoder, const char* operation);
         void endEncoding(id<MTLAccelerationStructureCommandEncoder> encoder);
 
