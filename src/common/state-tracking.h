@@ -125,6 +125,8 @@ namespace nvrhi
 
         std::unordered_map<TextureStateExtension*, TextureState> m_TextureStates;
         std::unordered_map<BufferStateExtension*, BufferState> m_BufferStates;
+        std::vector<std::pair<TextureStateExtension*, TextureState*>> m_ActiveTextures;
+        std::vector<std::pair<BufferStateExtension*, BufferState*>> m_ActiveBuffers;
         uint32_t m_Generation = 1;
 
         // Deferred transitions of textures and buffers to permanent states.

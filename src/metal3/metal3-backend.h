@@ -162,6 +162,7 @@ namespace nvrhi::metal3
     {
         ArgumentTableAllocation allocation;
         uint64_t volatileBufferVersion = 0;
+        uint64_t generation = 0;
     };
 
     // implementation in metal3-constants.cpp
@@ -231,6 +232,7 @@ namespace nvrhi::metal3
         UploadAllocation allocation;
         size_t writtenSize = 0;
         uint64_t version = 0;
+        uint64_t generation = 0;
     };
 
     // metal resource cache per nvrhi binding item
@@ -929,6 +931,9 @@ namespace nvrhi::metal3
         std::unordered_map<MetalArgumentTableCacheKey, MetalArgumentTableCacheEntry, MetalArgumentTableCacheKeyHash> m_ArgumentTableCache;
         uint64_t m_ArgumentTableAllocationCount = 0;
         size_t m_ArgumentTablePageCountAtOpen = 0;
+        uint64_t m_CommandBufferGeneration = 1;
+        size_t m_LiveArgumentTableEntries = 0;
+        size_t m_LiveVolatileBufferEntries = 0;
 
         std::array<uint8_t, c_MaxPushConstantSize> m_PushConstants{};
         size_t m_PushConstantSize = 0;

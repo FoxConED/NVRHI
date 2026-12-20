@@ -335,14 +335,12 @@ namespace nvrhi
 
     void CommandListResourceStateTracker::keepBufferInitialStates()
     {
-        for (auto& [buffer, tracking] : m_BufferStates)
+        for (auto& [buffer, tracking] : m_ActiveBuffers)
         {
-            if (tracking.generation != m_Generation)
-                continue;
             if (buffer->descRef.keepInitialState && 
                 !buffer->permanentState &&
                 !buffer->descRef.isVolatile &&
-                !tracking.permanentTransition)
+                !tracking->permanentTransition)
             {
                 requireBufferState(buffer, buffer->descRef.initialState);
             }
@@ -351,13 +349,11 @@ namespace nvrhi
 
     void CommandListResourceStateTracker::keepTextureInitialStates()
     {
-        for (auto& [texture, tracking] : m_TextureStates)
+        for (auto& [texture, tracking] : m_ActiveTextures)
         {
-            if (tracking.generation != m_Generation)
-                continue;
             if (texture->descRef.keepInitialState && 
                 !texture->permanentState && 
-                !tracking.permanentTransition)
+                !tracking->permanentTransition)
             {
                 requireTextureState(texture, AllSubresources, texture->descRef.initialState);
             }
@@ -396,22 +392,17 @@ namespace nvrhi
         }
         m_PermanentBufferStates.clear();
 
-        size_t liveTextures = 0;
-        for (const auto& [texture, stateTracking] : m_TextureStates)
+        for (const auto& [texture, stateTracking] : m_ActiveTextures)
         {
-            if (stateTracking.generation != m_Generation)
-                continue;
-            ++liveTextures;
+            (void)stateTracking;
             if (texture->descRef.keepInitialState && !texture->stateInitialized)
                 texture->stateInitialized = true;
         }
 
-        size_t liveBuffers = 0;
-        for (const auto& [buffer, stateTracking] : m_BufferStates)
-        {
-            if (stateTracking.generation == m_Generation)
-                ++liveBuffers;
-        }
+        const size_t liveTextures = m_ActiveTextures.size();
+        const size_t liveBuffers = m_ActiveBuffers.size();
+        m_ActiveTextures.clear();
+        m_ActiveBuffers.clear();
 
         if (m_TextureStates.size() > 2 * liveTextures + 1024)
         {
@@ -457,6 +448,7 @@ namespace nvrhi
             tracking.state = texture->stateInitialized ? texture->descRef.initialState : ResourceStates::Common;
         }
 
+        m_ActiveTextures.emplace_back(texture, &tracking);
         return &tracking;
     }
 
@@ -484,6 +476,7 @@ namespace nvrhi
             tracking.state = buffer->descRef.initialState;
         }
 
+        m_ActiveBuffers.emplace_back(buffer, &tracking);
         return &tracking;
     }
 

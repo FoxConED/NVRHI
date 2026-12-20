@@ -1129,7 +1129,9 @@ namespace nvrhi::metal3
         }
         auto* buffer = static_cast<Buffer*>(resource.resource.Get());
         auto allocationIt = buffer ? m_VolatileBufferAllocations.find(buffer) : m_VolatileBufferAllocations.end();
-        if (allocationIt == m_VolatileBufferAllocations.end() || !allocationIt->second.allocation.buffer)
+        if (allocationIt == m_VolatileBufferAllocations.end() ||
+            allocationIt->second.generation != m_CommandBufferGeneration ||
+            !allocationIt->second.allocation.buffer)
             return false;
         const VolatileBufferAllocation& allocation = allocationIt->second;
         if (resource.bufferOffset >= allocation.writtenSize)
@@ -1870,33 +1872,36 @@ namespace nvrhi::metal3
         }
         else
             m_StateTracker = CommandListResourceStateTracker(m_Context.messageCallback);
-        auto resetAllocations = [](auto& cache) {
-            const size_t live = std::count_if(cache.begin(), cache.end(), [](const auto& entry) {
-                return entry.second.allocation.buffer != nil;
-            });
-            const bool prune = cache.size() > 2 * live + 1024;
+        auto pruneCache = [](auto& cache, size_t live, uint64_t generation) {
+            if (cache.size() <= 2 * live + 1024)
+                return;
             for (auto it = cache.begin(); it != cache.end();)
             {
-                if (prune && !it->second.allocation.buffer)
+                if (it->second.generation != generation)
                     it = cache.erase(it);
                 else
-                {
-                    it->second = {};
                     ++it;
-                }
             }
         };
+        pruneCache(m_ArgumentTableCache, m_LiveArgumentTableEntries, m_CommandBufferGeneration);
+        pruneCache(m_VolatileBufferAllocations, m_LiveVolatileBufferEntries, m_CommandBufferGeneration);
+        if (++m_CommandBufferGeneration == 0)
+        {
+            m_ArgumentTableCache.clear();
+            m_VolatileBufferAllocations.clear();
+            m_CommandBufferGeneration = 1;
+        }
+        m_LiveArgumentTableEntries = 0;
+        m_LiveVolatileBufferEntries = 0;
         m_PushConstantSize = 0;
         m_BindingStatesDirty = true;
         m_ArgumentTablesDirty = false;
-        resetAllocations(m_ArgumentTableCache);
         m_DebugGroups.clear();
         m_UploadManager.beginCommandBuffer();
         m_ArgumentTableManager.beginCommandBuffer();
         m_TransientIndirectResources.beginCommandBuffer();
         m_ArgumentTableAllocationCount = 0;
         m_ArgumentTablePageCountAtOpen = m_ArgumentTableManager.getChunkCount();
-        resetAllocations(m_VolatileBufferAllocations);
         m_VolatileBufferWriteVersion = 0;
         m_CurrentGraphicsStateValid = false;
         m_CurrentComputeStateValid = false;
@@ -2312,17 +2317,23 @@ namespace nvrhi::metal3
             if (destOffsetBytes != 0 || dataSize != buffer->desc.byteSize)
             {
                 auto previous = m_VolatileBufferAllocations.find(buffer);
-                if (previous != m_VolatileBufferAllocations.end() && previous->second.allocation.buffer)
+                if (previous != m_VolatileBufferAllocations.end() &&
+                    previous->second.generation == m_CommandBufferGeneration &&
+                    previous->second.allocation.buffer)
                     std::memcpy(allocation.cpuAddress, previous->second.allocation.cpuAddress, buffer->desc.byteSize);
                 else
                     std::memset(allocation.cpuAddress, 0, buffer->desc.byteSize);
             }
             std::memcpy(static_cast<uint8_t*>(allocation.cpuAddress) + destOffsetBytes, data, dataSize);
-            VolatileBufferAllocation record;
+            VolatileBufferAllocation& record = m_VolatileBufferAllocations[buffer];
+            if (record.generation != m_CommandBufferGeneration)
+            {
+                record.generation = m_CommandBufferGeneration;
+                ++m_LiveVolatileBufferEntries;
+            }
             record.allocation = allocation;
             record.writtenSize = buffer->desc.byteSize;
             record.version = ++m_VolatileBufferWriteVersion;
-            m_VolatileBufferAllocations[buffer] = record;
             m_ArgumentTablesDirty = true;
             return;
         }
@@ -3829,7 +3840,9 @@ namespace nvrhi::metal3
                         continue;
                     auto* buffer = static_cast<Buffer*>(resource->resource.Get());
                     const auto current = m_VolatileBufferAllocations.find(buffer);
-                    if (current == m_VolatileBufferAllocations.end() || !current->second.allocation.buffer)
+                    if (current == m_VolatileBufferAllocations.end() ||
+                        current->second.generation != m_CommandBufferGeneration ||
+                        !current->second.allocation.buffer)
                         return createArgumentTable(plan, bindingSets);
                     volatileBufferVersion = std::max(volatileBufferVersion, current->second.version);
                 }
@@ -3840,11 +3853,18 @@ namespace nvrhi::metal3
         auto cached = m_ArgumentTableCache.find(key);
         if (cached != m_ArgumentTableCache.end())
         {
-            if (!cached->second.allocation.buffer || cached->second.volatileBufferVersion != volatileBufferVersion)
+            if (cached->second.generation != m_CommandBufferGeneration ||
+                !cached->second.allocation.buffer ||
+                cached->second.volatileBufferVersion != volatileBufferVersion)
             {
                 allocation = createArgumentTable(plan, bindingSets);
                 if (!allocation.buffer)
                     return allocation;
+                if (cached->second.generation != m_CommandBufferGeneration)
+                {
+                    cached->second.generation = m_CommandBufferGeneration;
+                    ++m_LiveArgumentTableEntries;
+                }
                 cached->second.allocation = allocation;
                 cached->second.volatileBufferVersion = volatileBufferVersion;
             }
@@ -3855,7 +3875,8 @@ namespace nvrhi::metal3
         if (!allocation.buffer)
             return allocation;
 
-        m_ArgumentTableCache.emplace(std::move(key), MetalArgumentTableCacheEntry{ allocation, volatileBufferVersion });
+        ++m_LiveArgumentTableEntries;
+        m_ArgumentTableCache.emplace(std::move(key), MetalArgumentTableCacheEntry{ allocation, volatileBufferVersion, m_CommandBufferGeneration });
         return allocation;
     }
 
