@@ -181,17 +181,45 @@ namespace nvrhi::metal3
         m_GeometryEmulationDrawStateValid = false;
         m_GeometryEmulationVertexBuffers = nil;
         m_GeometryEmulationVertexBuffersOffset = 0;
-        m_VertexBufferBindings.fill({});
-        m_FragmentBufferBindings.fill({});
 
-        [encoder setRenderPipelineState:pipeline->pipeline];
-        [encoder setDepthStencilState:pipeline->depthStencilState];
-        [encoder setCullMode:pipeline->cullMode];
-        [encoder setFrontFacingWinding:pipeline->frontWinding];
+        if (!m_BoundRenderStateValid || pipeline->pipeline != m_BoundRenderPipeline)
+        {
+            [encoder setRenderPipelineState:pipeline->pipeline];
+            m_BoundRenderPipeline = pipeline->pipeline;
+        }
+        if (!m_BoundRenderStateValid || pipeline->depthStencilState != m_BoundDepthStencilState)
+        {
+            [encoder setDepthStencilState:pipeline->depthStencilState];
+            m_BoundDepthStencilState = pipeline->depthStencilState;
+        }
+        if (!m_BoundRenderStateValid || pipeline->cullMode != m_BoundCullMode)
+        {
+            [encoder setCullMode:pipeline->cullMode];
+            m_BoundCullMode = pipeline->cullMode;
+        }
+        if (!m_BoundRenderStateValid || pipeline->frontWinding != m_BoundFrontWinding)
+        {
+            [encoder setFrontFacingWinding:pipeline->frontWinding];
+            m_BoundFrontWinding = pipeline->frontWinding;
+        }
         const DepthStencilState& depthStencil = pipeline->desc.renderState.depthStencilState;
-        [encoder setStencilReferenceValue:depthStencil.dynamicStencilRef ? state.dynamicStencilRefValue : depthStencil.stencilRefValue];
-        [encoder setBlendColorRed:state.blendConstantColor.r green:state.blendConstantColor.g
-            blue:state.blendConstantColor.b alpha:state.blendConstantColor.a];
+        const uint32_t stencilRef = depthStencil.dynamicStencilRef ? state.dynamicStencilRefValue : depthStencil.stencilRefValue;
+        if (!m_BoundRenderStateValid || stencilRef != m_BoundStencilRef)
+        {
+            [encoder setStencilReferenceValue:stencilRef];
+            m_BoundStencilRef = stencilRef;
+        }
+        if (!m_BoundRenderStateValid ||
+            state.blendConstantColor.r != m_BoundBlendColor.r ||
+            state.blendConstantColor.g != m_BoundBlendColor.g ||
+            state.blendConstantColor.b != m_BoundBlendColor.b ||
+            state.blendConstantColor.a != m_BoundBlendColor.a)
+        {
+            [encoder setBlendColorRed:state.blendConstantColor.r green:state.blendConstantColor.g
+                blue:state.blendConstantColor.b alpha:state.blendConstantColor.a];
+            m_BoundBlendColor = state.blendConstantColor;
+        }
+        m_BoundRenderStateValid = true;
         m_BindingStatesDirty = false;
         m_ArgumentTablesDirty = false;
 

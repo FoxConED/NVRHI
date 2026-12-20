@@ -1798,9 +1798,21 @@ namespace nvrhi::metal3
         m_BindingStatesDirty = true;
         m_ArgumentTablesDirty = false;
         m_RenderEncoderWrites.clear();
+        resetEncoderStateCache();
 #if defined(NVRHI_METAL3_WITH_TRACY) && defined(TRACY_ENABLE)
         m_TracyEncoderScope.reset();
 #endif
+    }
+
+    void CommandList::resetEncoderStateCache()
+    {
+        m_BoundRenderPipeline = nil;
+        m_BoundDepthStencilState = nil;
+        m_BoundComputePipeline = nil;
+        m_BoundRenderStateValid = false;
+        m_VertexBufferBindings.fill({});
+        m_FragmentBufferBindings.fill({});
+        m_ComputeBufferBindings.fill({});
     }
 
     id<MTLAccelerationStructureCommandEncoder> CommandList::getOrCreateAccelEncoder(const char* operation)
@@ -1923,6 +1935,8 @@ namespace nvrhi::metal3
         m_ArgumentTablesDirty = false;
         m_DebugGroups.clear();
         m_RecentNativeBuffers = {};
+        m_DescriptorSnapshotCacheCount = 0;
+        resetEncoderStateCache();
         m_MarkersEnabled = traceMetalRuntime() || encoderExecutionStatusEnabled() ||
             [MTLCaptureManager sharedCaptureManager].isCapturing;
         m_UploadManager.beginCommandBuffer();
@@ -1991,6 +2005,7 @@ namespace nvrhi::metal3
         if (m_EncoderFenceArmed)
             m_Device->m_Queues[uint32_t(m_Desc.queueType)].fenceArmed = true;
         m_RecentNativeBuffers = {};
+        m_DescriptorSnapshotCacheCount = 0;
         m_LifetimeTracker->m_CommandBuffers.push_back({
             trackedCmdBuffer,
             std::move(m_ReferencedBindingSets),
@@ -3619,7 +3634,11 @@ namespace nvrhi::metal3
             return;
         }
 
-        [encoder setComputePipelineState:pipeline->pipeline];
+        if (pipeline->pipeline != m_BoundComputePipeline)
+        {
+            [encoder setComputePipelineState:pipeline->pipeline];
+            m_BoundComputePipeline = pipeline->pipeline;
+        }
         m_BindingStatesDirty = false;
         m_ArgumentTablesDirty = false;
         applyComputeBindings(encoder, state);
@@ -3628,7 +3647,7 @@ namespace nvrhi::metal3
         if (allocation.buffer)
         {
             referenceNativeBuffer(allocation.buffer);
-            [encoder setBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+            bindComputeBuffer(encoder, allocation.buffer, allocation.offset, kIRArgumentBufferBindPoint);
         }
         else if (traceMetalRuntime() && pipeline->computeBindingPlan.valid && pipeline->computeBindingPlan.resourceCount != 0)
         {
@@ -3699,17 +3718,45 @@ namespace nvrhi::metal3
         m_GeometryEmulationDrawStateValid = false;
         m_GeometryEmulationVertexBuffers = nil;
         m_GeometryEmulationVertexBuffersOffset = 0;
-        m_VertexBufferBindings.fill({});
-        m_FragmentBufferBindings.fill({});
 
-        [encoder setRenderPipelineState:pipeline->pipeline];
-        [encoder setDepthStencilState:pipeline->depthStencilState];
-        [encoder setCullMode:pipeline->cullMode];
-        [encoder setFrontFacingWinding:pipeline->frontWinding];
+        if (!m_BoundRenderStateValid || pipeline->pipeline != m_BoundRenderPipeline)
+        {
+            [encoder setRenderPipelineState:pipeline->pipeline];
+            m_BoundRenderPipeline = pipeline->pipeline;
+        }
+        if (!m_BoundRenderStateValid || pipeline->depthStencilState != m_BoundDepthStencilState)
+        {
+            [encoder setDepthStencilState:pipeline->depthStencilState];
+            m_BoundDepthStencilState = pipeline->depthStencilState;
+        }
+        if (!m_BoundRenderStateValid || pipeline->cullMode != m_BoundCullMode)
+        {
+            [encoder setCullMode:pipeline->cullMode];
+            m_BoundCullMode = pipeline->cullMode;
+        }
+        if (!m_BoundRenderStateValid || pipeline->frontWinding != m_BoundFrontWinding)
+        {
+            [encoder setFrontFacingWinding:pipeline->frontWinding];
+            m_BoundFrontWinding = pipeline->frontWinding;
+        }
         const DepthStencilState& depthStencil = pipeline->desc.renderState.depthStencilState;
-        [encoder setStencilReferenceValue:depthStencil.dynamicStencilRef ? state.dynamicStencilRefValue : depthStencil.stencilRefValue];
-        [encoder setBlendColorRed:state.blendConstantColor.r green:state.blendConstantColor.g
-            blue:state.blendConstantColor.b alpha:state.blendConstantColor.a];
+        const uint32_t stencilRef = depthStencil.dynamicStencilRef ? state.dynamicStencilRefValue : depthStencil.stencilRefValue;
+        if (!m_BoundRenderStateValid || stencilRef != m_BoundStencilRef)
+        {
+            [encoder setStencilReferenceValue:stencilRef];
+            m_BoundStencilRef = stencilRef;
+        }
+        if (!m_BoundRenderStateValid ||
+            state.blendConstantColor.r != m_BoundBlendColor.r ||
+            state.blendConstantColor.g != m_BoundBlendColor.g ||
+            state.blendConstantColor.b != m_BoundBlendColor.b ||
+            state.blendConstantColor.a != m_BoundBlendColor.a)
+        {
+            [encoder setBlendColorRed:state.blendConstantColor.r green:state.blendConstantColor.g
+                blue:state.blendConstantColor.b alpha:state.blendConstantColor.a];
+            m_BoundBlendColor = state.blendConstantColor;
+        }
+        m_BoundRenderStateValid = true;
         m_BindingStatesDirty = false;
         m_ArgumentTablesDirty = false;
 
@@ -3798,7 +3845,7 @@ namespace nvrhi::metal3
                     continue;
                 }
                 auto* descriptorTable = static_cast<DescriptorTable*>(bindingSets[table.layoutIndex]);
-                auto snapshot = descriptorTable->getSnapshot(m_Context);
+                DescriptorTableSnapshot* snapshot = getDescriptorTableSnapshot(descriptorTable);
                 if (!snapshot || !snapshot->buffer)
                 {
                     m_RecordingFailed = true;
@@ -3806,7 +3853,6 @@ namespace nvrhi::metal3
                     continue;
                 }
                 address = snapshot->buffer.gpuAddress;
-                referenceDescriptorSnapshot(snapshot);
             }
             std::memcpy(static_cast<uint8_t*>(upload.cpuAddress) + table.byteOffset, &address, sizeof(address));
         }
@@ -3947,10 +3993,9 @@ namespace nvrhi::metal3
                 }
                 bound[sampler] = true;
             }
-            auto snapshot = table->getSnapshot(m_Context);
+            DescriptorTableSnapshot* snapshot = getDescriptorTableSnapshot(table);
             if (!snapshot)
                 continue;
-            referenceDescriptorSnapshot(snapshot);
             const NSUInteger index = sampler ? kIRSamplerHeapBindPoint : kIRDescriptorHeapBindPoint;
             if (direct)
             {
@@ -3994,12 +4039,11 @@ namespace nvrhi::metal3
                 }
                 bound[sampler] = true;
             }
-            auto snapshot = table->getSnapshot(m_Context);
+            DescriptorTableSnapshot* snapshot = getDescriptorTableSnapshot(table);
             if (!snapshot)
                 continue;
-            referenceDescriptorSnapshot(snapshot);
             if (direct)
-                [encoder setBuffer:snapshot->buffer offset:0 atIndex:sampler ? kIRSamplerHeapBindPoint : kIRDescriptorHeapBindPoint];
+                bindComputeBuffer(encoder, snapshot->buffer, 0, sampler ? kIRSamplerHeapBindPoint : kIRDescriptorHeapBindPoint);
         }
         if ((plan.directlyIndexedResourceHeap && !bound[0]) || (plan.directlyIndexedSamplerHeap && !bound[1]))
         {
@@ -4171,6 +4215,49 @@ namespace nvrhi::metal3
             bindDescriptorTables(encoder, state.bindings, static_cast<ComputePipeline*>(state.pipeline)->computeBindingPlan);
     }
 
+    DescriptorTableSnapshot* CommandList::getDescriptorTableSnapshot(DescriptorTable* table)
+    {
+        if (!table)
+            return nullptr;
+        const uint64_t version = table->version.load(std::memory_order_acquire);
+        for (uint32_t index = 0; index < m_DescriptorSnapshotCacheCount; ++index)
+        {
+            if (m_DescriptorSnapshotCache[index].table == table)
+            {
+                if (m_DescriptorSnapshotCache[index].version == version)
+                    return m_DescriptorSnapshotCache[index].snapshot;
+                auto snapshot = table->getSnapshot(m_Context);
+                if (!snapshot)
+                    return nullptr;
+                referenceDescriptorSnapshot(snapshot);
+                m_DescriptorSnapshotCache[index].version = version;
+                m_DescriptorSnapshotCache[index].snapshot = snapshot.get();
+                return snapshot.get();
+            }
+        }
+        auto snapshot = table->getSnapshot(m_Context);
+        if (!snapshot)
+            return nullptr;
+        referenceDescriptorSnapshot(snapshot);
+        if (m_DescriptorSnapshotCacheCount < m_DescriptorSnapshotCache.size())
+            m_DescriptorSnapshotCache[m_DescriptorSnapshotCacheCount++] = { table, version, snapshot.get() };
+        else
+            m_DescriptorSnapshotCache[m_DescriptorSnapshotCache.size() - 1] = { table, version, snapshot.get() };
+        return snapshot.get();
+    }
+
+    void CommandList::bindComputeBuffer(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index)
+    {
+        if (index < m_ComputeBufferBindings.size())
+        {
+            const GraphicsBufferBinding& current = m_ComputeBufferBindings[index];
+            if (current.buffer == buffer && current.offset == offset && buffer != nil)
+                return;
+            m_ComputeBufferBindings[index] = { buffer, offset };
+        }
+        [encoder setBuffer:buffer offset:offset atIndex:index];
+    }
+
     void CommandList::referenceNativeBuffer(id<MTLBuffer> buffer)
     {
         if (!buffer || buffer == m_RecentNativeBuffers[0] || buffer == m_RecentNativeBuffers[1])
@@ -4267,7 +4354,7 @@ namespace nvrhi::metal3
             if (!allocation.buffer)
                 return;
             referenceNativeBuffer(allocation.buffer);
-            [m_ComputeEncoder setBuffer:allocation.buffer offset:allocation.offset atIndex:kIRArgumentBufferBindPoint];
+            bindComputeBuffer(m_ComputeEncoder, allocation.buffer, allocation.offset, kIRArgumentBufferBindPoint);
         }
     }
 
@@ -4298,13 +4385,19 @@ namespace nvrhi::metal3
         }
         if (stages & MTLRenderStageVertex)
         {
-            m_VertexBufferBindings[index] = { buffer, offset };
-            [encoder setVertexBuffer:buffer offset:offset atIndex:index];
+            if (!(m_VertexBufferBindings[index].buffer == buffer && m_VertexBufferBindings[index].offset == offset && buffer != nil))
+            {
+                m_VertexBufferBindings[index] = { buffer, offset };
+                [encoder setVertexBuffer:buffer offset:offset atIndex:index];
+            }
         }
         if (stages & MTLRenderStageFragment)
         {
-            m_FragmentBufferBindings[index] = { buffer, offset };
-            [encoder setFragmentBuffer:buffer offset:offset atIndex:index];
+            if (!(m_FragmentBufferBindings[index].buffer == buffer && m_FragmentBufferBindings[index].offset == offset && buffer != nil))
+            {
+                m_FragmentBufferBindings[index] = { buffer, offset };
+                [encoder setFragmentBuffer:buffer offset:offset atIndex:index];
+            }
         }
         if (@available(macOS 13.0, *))
         {

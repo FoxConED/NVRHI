@@ -896,6 +896,25 @@ namespace nvrhi::metal3
         };
         std::array<GraphicsBufferBinding, 31> m_VertexBufferBindings{};
         std::array<GraphicsBufferBinding, 31> m_FragmentBufferBindings{};
+        std::array<GraphicsBufferBinding, 31> m_ComputeBufferBindings{};
+
+        __unsafe_unretained id<MTLRenderPipelineState> m_BoundRenderPipeline = nil;
+        __unsafe_unretained id<MTLDepthStencilState> m_BoundDepthStencilState = nil;
+        __unsafe_unretained id<MTLComputePipelineState> m_BoundComputePipeline = nil;
+        MTLCullMode m_BoundCullMode = MTLCullModeNone;
+        MTLWinding m_BoundFrontWinding = MTLWindingClockwise;
+        uint32_t m_BoundStencilRef = 0;
+        Color m_BoundBlendColor{};
+        bool m_BoundRenderStateValid = false;
+
+        struct CachedDescriptorSnapshot
+        {
+            const DescriptorTable* table = nullptr;
+            uint64_t version = 0;
+            DescriptorTableSnapshot* snapshot = nullptr;
+        };
+        std::array<CachedDescriptorSnapshot, 4> m_DescriptorSnapshotCache{};
+        uint32_t m_DescriptorSnapshotCacheCount = 0;
 
         bool m_BindingStatesDirty = false;
         bool m_ArgumentTablesDirty = false;
@@ -947,6 +966,9 @@ namespace nvrhi::metal3
         bool m_MarkersEnabled = false;
         void referenceNativeBuffer(id<MTLBuffer> buffer);
         void referenceStateResource(IResource* resource);
+        DescriptorTableSnapshot* getDescriptorTableSnapshot(DescriptorTable* table);
+        void resetEncoderStateCache();
+        void bindComputeBuffer(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index);
         void beginEncoding(id<MTLAccelerationStructureCommandEncoder> encoder, const char* operation);
         void endEncoding(id<MTLAccelerationStructureCommandEncoder> encoder);
 
