@@ -2654,6 +2654,7 @@ namespace nvrhi::metal3
         endEncoding();
         flushPendingClears();
         MTLComputePassDescriptor* cp = [MTLComputePassDescriptor computePassDescriptor];
+        cp.dispatchType = MTLDispatchTypeConcurrent;
 #if defined(NVRHI_METAL3_WITH_TRACY) && defined(TRACY_ENABLE)
         beginTracyComputeEncoderZone(cp);
 #endif
@@ -3668,7 +3669,15 @@ namespace nvrhi::metal3
         if (!m_ComputeEncoder || m_BindingStatesDirty)
             setComputeState(m_CurrentComputeState);
         else if (m_ArgumentTablesDirty)
+        {
+            if (m_EnableAutomaticBarriers)
+            {
+                for (IBindingSet* bindingSet : m_CurrentComputeState.bindings)
+                    setResourceStatesForBindingSet(bindingSet);
+                commitBarriers();
+            }
             rebindArgumentTables();
+        }
         id<MTLComputeCommandEncoder> encoder = m_ComputeEncoder;
         auto* pipeline = static_cast<ComputePipeline*>(m_CurrentComputeState.pipeline);
         if (!encoder || !pipeline)
@@ -3697,7 +3706,15 @@ namespace nvrhi::metal3
         if (!m_ComputeEncoder || m_BindingStatesDirty)
             setComputeState(m_CurrentComputeState);
         else if (m_ArgumentTablesDirty)
+        {
+            if (m_EnableAutomaticBarriers)
+            {
+                for (IBindingSet* bindingSet : m_CurrentComputeState.bindings)
+                    setResourceStatesForBindingSet(bindingSet);
+                commitBarriers();
+            }
             rebindArgumentTables();
+        }
         if (!m_ComputeEncoder)
         {
             m_RecordingFailed = true;
