@@ -117,6 +117,7 @@ namespace nvrhi::metal3
         uint32_t resourceCount = 0;
         uint64_t argumentBufferSize = 0;
         std::vector<MetalBindingPlanEntry> entries;
+        std::vector<uint32_t> cbvEntryIndices;
         std::vector<MscDescriptorTable> descriptorTables;
     };
 
@@ -252,6 +253,9 @@ namespace nvrhi::metal3
 
         id<MTLAccelerationStructure> accelerationStructure = nil;
         MTLResourceUsage usage = MTLResourceUsageRead;
+        alignas(8) uint8_t encodedDescriptor[24]{};
+        bool hasEncodedDescriptor = false;
+        bool isCpuMappableBuffer = false;
     };
 
     bool encodeMetalBindingResource(IRDescriptorTableEntry* entry, const MetalBindingResource& resource);
@@ -597,10 +601,16 @@ namespace nvrhi::metal3
     class BindingSet : public RefCounter<IBindingSet>
     {
     public:
+        static constexpr uint32_t c_MaxDirectSlot = 32;
+        static constexpr uint8_t c_InvalidSlotEntry = 0xffu;
+
         BindingSetDesc desc;
         BindingLayoutHandle layout;
         std::vector<ResourceHandle> resources;
         std::vector<MetalBindingResource> entries;
+        uint8_t slotToEntryIndex[4][c_MaxDirectSlot];
+        bool hasHighSlot = false;
+        bool hasVolatileConstantBuffers = false;
         uint64_t version = 1;
         const BindingSetDesc* getDesc() const override { return &desc; }
         IBindingLayout* getLayout() const override { return layout; }
@@ -613,7 +623,7 @@ namespace nvrhi::metal3
         mutable std::mutex mutex;
         std::vector<MetalBindingResource> entries;
         std::shared_ptr<DescriptorTableSnapshot> snapshot;
-        uint64_t version = 1;
+        std::atomic<uint64_t> version{ 1 };
         const BindingSetDesc* getDesc() const override { return nullptr; }
         IBindingLayout* getLayout() const override { return layout; }
         uint32_t getCapacity() const override;

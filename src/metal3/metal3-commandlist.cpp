@@ -990,8 +990,7 @@ namespace nvrhi::metal3
             if (bindingSet && !bindingSet->getDesc())
             {
                 auto* table = static_cast<DescriptorTable*>(bindingSet);
-                std::lock_guard<std::mutex> lock(table->mutex);
-                key.bindingSetVersions[index] = table->version;
+                key.bindingSetVersions[index] = table->version.load(std::memory_order_acquire);
             }
             else
                 key.bindingSetVersions[index] = bindingSet ? static_cast<BindingSet*>(bindingSet)->version : 0;
@@ -1085,6 +1084,17 @@ namespace nvrhi::metal3
         if (!set)
             return nullptr;
 
+        if (planEntry.slot < BindingSet::c_MaxDirectSlot)
+        {
+            const uint8_t entryIndex = set->slotToEntryIndex[uint8_t(planEntry.argumentType)][planEntry.slot];
+            if (entryIndex != BindingSet::c_InvalidSlotEntry)
+                return &set->entries[entryIndex];
+            if (!set->hasHighSlot)
+                return nullptr;
+        }
+        else if (!set->hasHighSlot)
+            return nullptr;
+
         for (const MetalBindingResource& entry : set->entries)
         {
             if (entry.type == ResourceType::None ||
@@ -1101,10 +1111,19 @@ namespace nvrhi::metal3
 
     bool CommandList::encodeArgumentTableEntry(IRDescriptorTableEntry* entry, const MetalBindingResource& resource)
     {
+        if (resource.hasEncodedDescriptor)
+        {
+            static_assert(sizeof(IRDescriptorTableEntry) == sizeof(resource.encodedDescriptor),
+                "IRDescriptorTableEntry size mismatch");
+            std::memcpy(entry, resource.encodedDescriptor, sizeof(IRDescriptorTableEntry));
+            if (resource.isCpuMappableBuffer)
+                referenceBuffer(static_cast<IBuffer*>(resource.resource.Get()));
+            return true;
+        }
         if (resource.type != ResourceType::VolatileConstantBuffer)
         {
             const bool encoded = encodeMetalBindingResource(entry, resource);
-            if (encoded && isBufferType(resource.type))
+            if (encoded && resource.isCpuMappableBuffer)
                 referenceBuffer(static_cast<IBuffer*>(resource.resource.Get()));
             return encoded;
         }
@@ -3789,16 +3808,32 @@ namespace nvrhi::metal3
         }
 
         uint64_t volatileBufferVersion = 0;
-        for (const MetalBindingPlanEntry& entry : plan.entries)
+        if (!plan.cbvEntryIndices.empty())
         {
-            const MetalBindingResource* resource = findArgumentTableResource(bindingSets, entry);
-            if (!resource || resource->type != ResourceType::VolatileConstantBuffer)
-                continue;
-            auto* buffer = static_cast<Buffer*>(resource->resource.Get());
-            const auto current = m_VolatileBufferAllocations.find(buffer);
-            if (current == m_VolatileBufferAllocations.end() || !current->second.allocation.buffer)
-                return createArgumentTable(plan, bindingSets);
-            volatileBufferVersion = std::max(volatileBufferVersion, current->second.version);
+            bool anyVolatileSet = false;
+            for (IBindingSet* bs : bindingSets)
+            {
+                if (bs && bs->getDesc() && static_cast<BindingSet*>(bs)->hasVolatileConstantBuffers)
+                {
+                    anyVolatileSet = true;
+                    break;
+                }
+            }
+            if (anyVolatileSet)
+            {
+                for (uint32_t entryIndex : plan.cbvEntryIndices)
+                {
+                    const MetalBindingPlanEntry& entry = plan.entries[entryIndex];
+                    const MetalBindingResource* resource = findArgumentTableResource(bindingSets, entry);
+                    if (!resource || resource->type != ResourceType::VolatileConstantBuffer)
+                        continue;
+                    auto* buffer = static_cast<Buffer*>(resource->resource.Get());
+                    const auto current = m_VolatileBufferAllocations.find(buffer);
+                    if (current == m_VolatileBufferAllocations.end() || !current->second.allocation.buffer)
+                        return createArgumentTable(plan, bindingSets);
+                    volatileBufferVersion = std::max(volatileBufferVersion, current->second.version);
+                }
+            }
         }
 
         MetalArgumentTableCacheKey key = makeArgumentTableCacheKey(plan, bindingSets);

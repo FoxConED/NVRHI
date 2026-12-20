@@ -169,6 +169,14 @@ namespace nvrhi::metal3
             }
         }
 
+        plan.cbvEntryIndices.clear();
+        for (uint32_t entryIndex = 0; entryIndex < plan.entries.size(); ++entryIndex)
+        {
+            const MetalBindingPlanEntry& entry = plan.entries[entryIndex];
+            if (entry.layoutMatched && entry.argumentType == MscArgumentType::CBV)
+                plan.cbvEntryIndices.push_back(entryIndex);
+        }
+
         return plan;
     }
     static MTLResourceUsage usageForBinding(ResourceType type)
@@ -235,6 +243,7 @@ namespace nvrhi::metal3
                 entry.buffer = buffer->buffer;
                 entry.bufferOffset = NSUInteger(range.byteOffset);
                 entry.bufferSize = NSUInteger(range.byteSize);
+                entry.isCpuMappableBuffer = buffer->desc.cpuAccess != CpuAccessMode::None;
                 if (item.type == ResourceType::TypedBuffer_SRV || item.type == ResourceType::TypedBuffer_UAV)
                 {
                     const Format format = item.format == Format::UNKNOWN ? buffer->desc.format : item.format;
@@ -383,7 +392,7 @@ namespace nvrhi::metal3
         table->entries.resize(keep);
         table->entries.resize(newSize);
         table->snapshot.reset();
-        ++table->version;
+        table->version.fetch_add(1, std::memory_order_release);
     }
 
     DescriptorTableSnapshot::~DescriptorTableSnapshot()
@@ -425,7 +434,7 @@ namespace nvrhi::metal3
         }
         else
             table->snapshot.reset();
-        ++table->version;
+        table->version.fetch_add(1, std::memory_order_release);
         return true;
     }
 
@@ -483,6 +492,35 @@ namespace nvrhi::metal3
         return BindingLayoutHandle::Create(layout);
     }
 
+    static bool argumentTypeForResourceType(ResourceType type, MscArgumentType& outType)
+    {
+        switch (type)
+        {
+        case ResourceType::Texture_SRV:
+        case ResourceType::TypedBuffer_SRV:
+        case ResourceType::StructuredBuffer_SRV:
+        case ResourceType::RawBuffer_SRV:
+        case ResourceType::RayTracingAccelStruct:
+            outType = MscArgumentType::SRV;
+            return true;
+        case ResourceType::Texture_UAV:
+        case ResourceType::TypedBuffer_UAV:
+        case ResourceType::StructuredBuffer_UAV:
+        case ResourceType::RawBuffer_UAV:
+            outType = MscArgumentType::UAV;
+            return true;
+        case ResourceType::ConstantBuffer:
+        case ResourceType::VolatileConstantBuffer:
+            outType = MscArgumentType::CBV;
+            return true;
+        case ResourceType::Sampler:
+            outType = MscArgumentType::Sampler;
+            return true;
+        default:
+            return false;
+        }
+    }
+
     BindingSetHandle Device::createBindingSet(const BindingSetDesc& desc, IBindingLayout* layout)
     {
         if (!layout || !layout->getDesc())
@@ -491,6 +529,7 @@ namespace nvrhi::metal3
         set->desc = desc;
         set->layout = layout;
         set->version = 1;
+        std::memset(set->slotToEntryIndex, BindingSet::c_InvalidSlotEntry, sizeof(set->slotToEntryIndex));
 
         uint32_t registerSpace = 0;
         if (layout && layout->getDesc())
@@ -505,12 +544,40 @@ namespace nvrhi::metal3
 
             MetalBindingResource resource = normalizeBindingResource(item, registerSpace);
             IRDescriptorTableEntry encoded{};
-            if (item.resourceHandle && item.type != ResourceType::VolatileConstantBuffer &&
-                !encodeMetalBindingResource(&encoded, resource))
+            if (item.resourceHandle && item.type != ResourceType::VolatileConstantBuffer)
             {
-                m_Context.error("[nvrhi] Failed to create Metal binding-set resource view.");
-                delete set;
-                return nullptr;
+                if (!encodeMetalBindingResource(&encoded, resource))
+                {
+                    m_Context.error("[nvrhi] Failed to create Metal binding-set resource view.");
+                    delete set;
+                    return nullptr;
+                }
+                if (item.type != ResourceType::RayTracingAccelStruct)
+                {
+                    static_assert(sizeof(IRDescriptorTableEntry) == sizeof(resource.encodedDescriptor),
+                        "IRDescriptorTableEntry size mismatch");
+                    std::memcpy(resource.encodedDescriptor, &encoded, sizeof(encoded));
+                    resource.hasEncodedDescriptor = true;
+                }
+            }
+            if (item.type == ResourceType::VolatileConstantBuffer)
+                set->hasVolatileConstantBuffers = true;
+
+            const uint32_t entryIndex = uint32_t(set->entries.size());
+            MscArgumentType argType{};
+            if (argumentTypeForResourceType(item.type, argType))
+            {
+                const uint32_t effectiveSlot = item.slot + item.arrayElement;
+                if (effectiveSlot < BindingSet::c_MaxDirectSlot && entryIndex < BindingSet::c_InvalidSlotEntry)
+                {
+                    uint8_t& slotEntry = set->slotToEntryIndex[uint8_t(argType)][effectiveSlot];
+                    if (slotEntry == BindingSet::c_InvalidSlotEntry)
+                        slotEntry = uint8_t(entryIndex);
+                }
+                else
+                {
+                    set->hasHighSlot = true;
+                }
             }
             set->entries.push_back(std::move(resource));
         }
