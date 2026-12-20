@@ -913,6 +913,10 @@ namespace nvrhi::metal3
             return MTLPixelFormatR16Uint;
         case Format::R32_UINT:
             return MTLPixelFormatR32Uint;
+        case Format::RG32_UINT:
+            return MTLPixelFormatRG32Uint;
+        case Format::RGBA32_UINT:
+            return MTLPixelFormatRGBA32Uint;
         case Format::R16_FLOAT:
             return MTLPixelFormatR16Float;
         case Format::RG16_FLOAT:
@@ -923,6 +927,8 @@ namespace nvrhi::metal3
             return MTLPixelFormatRGBA16Unorm;
         case Format::R11G11B10_FLOAT:
             return MTLPixelFormatRG11B10Float;
+        case Format::R10G10B10A2_UNORM:
+            return MTLPixelFormatRGB10A2Unorm;
         case Format::R32_FLOAT:
             return MTLPixelFormatR32Float;
         case Format::RG32_FLOAT:
@@ -1119,7 +1125,8 @@ namespace nvrhi::metal3
         support = support | FormatSupport::Texture | FormatSupport::ShaderLoad;
         const bool float32 = format == Format::R32_FLOAT || format == Format::RG32_FLOAT
             || format == Format::RGBA32_FLOAT || format == Format::D32 || format == Format::D32S8;
-        const bool integer = format == Format::R16_UINT || format == Format::R32_UINT;
+        const bool integer = format == Format::R16_UINT || format == Format::R32_UINT
+            || format == Format::RG32_UINT || format == Format::RGBA32_UINT;
         if (!integer && (!float32 || m_Context.device.supports32BitFloatFiltering))
             support = support | FormatSupport::ShaderSample;
         if (info.hasDepth || info.hasStencil)

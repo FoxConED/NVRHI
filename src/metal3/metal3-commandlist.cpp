@@ -2499,7 +2499,15 @@ namespace nvrhi::metal3
         {
             const auto& attachment = framebuffer->desc.colorAttachments[index];
             auto* texture = static_cast<Texture*>(framebuffer->desc.colorAttachments[index].texture);
-            rp.colorAttachments[index].texture = texture ? texture->texture : nil;
+            id<MTLTexture> attachmentTexture = nil;
+            if (texture)
+            {
+                const Format viewFormat = attachment.format == Format::UNKNOWN ? texture->desc.format : attachment.format;
+                attachmentTexture = viewFormat != texture->desc.format
+                    ? texture->getView(viewFormat, AllSubresources, TextureDimension::Unknown)
+                    : texture->texture;
+            }
+            rp.colorAttachments[index].texture = attachmentTexture;
             rp.colorAttachments[index].level = attachment.subresources.baseMipLevel;
             rp.colorAttachments[index].slice = attachment.subresources.baseArraySlice;
             rp.colorAttachments[index].loadAction = MTLLoadActionLoad;
