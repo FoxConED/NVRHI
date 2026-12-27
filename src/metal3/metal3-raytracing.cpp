@@ -12,6 +12,9 @@ namespace nvrhi::metal3
         MTLAccelerationStructureUsage usage = MTLAccelerationStructureUsageNone;
         if ((flags & rt::AccelStructBuildFlags::AllowUpdate) != rt::AccelStructBuildFlags::None)
             usage |= MTLAccelerationStructureUsageRefit;
+        if ((flags & rt::AccelStructBuildFlags::PreferFastBuild) != rt::AccelStructBuildFlags::None &&
+            (flags & rt::AccelStructBuildFlags::PreferFastTrace) == rt::AccelStructBuildFlags::None)
+            usage |= MTLAccelerationStructureUsagePreferFastBuild;
         return usage;
     }
 
@@ -550,7 +553,12 @@ namespace nvrhi::metal3
         tlasDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
         tlasDesc.usage = convertBuildFlags(effectiveFlags);
 
-        MTLAccelerationStructureSizes sizes = [m_Context.device accelerationStructureSizesWithDescriptor:tlasDesc];
+        const bool canReuseSizes = performUpdate && as->allowUpdate && as->built &&
+            as->builtUsage == tlasDesc.usage && as->builtInstanceCount == numInstances &&
+            as->builtSizes.accelerationStructureSize > 0;
+        MTLAccelerationStructureSizes sizes = canReuseSizes
+            ? as->builtSizes
+            : [m_Context.device accelerationStructureSizesWithDescriptor:tlasDesc];
 
         bool storageReplaced = false;
         if (sizes.accelerationStructureSize > as->accelStruct.size)
@@ -624,6 +632,7 @@ namespace nvrhi::metal3
             as->builtBottomLevelAS = blasReferences;
             as->builtInstanceCount = numInstances;
             as->builtUsage = tlasDesc.usage;
+            as->builtSizes = sizes;
             as->builtInstances.assign(mtlInstances, mtlInstances + numInstances);
             as->built = true;
         }
